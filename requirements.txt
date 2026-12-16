@@ -1,0 +1,8 @@
+stable-worldmodel[train,env]==0.1.1
+torch>=2.4
+torchvision
+h5py
+scikit-learn
+omegaconf
+imageio
+pillow

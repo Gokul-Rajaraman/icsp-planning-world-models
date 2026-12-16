@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+banks/
+results/
+videos/
+.venv/
