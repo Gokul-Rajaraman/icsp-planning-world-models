@@ -1,4 +1,6 @@
-# ICSP: imagined closed-loop skill planning for frozen JEPA world models
+# icsp-planning-world-models
+
+ICSP (imagined closed-loop skill planning) for frozen JEPA world models.
 
 ICSP is a planner for pretrained [LeWorldModel (LeWM)](https://github.com/lucas-maes/le-wm) checkpoints. It leaves the
 world model frozen, learns a small goal-conditioned skill prior on the model's own latents, and replaces LeWM's
@@ -12,6 +14,14 @@ goal-reaching success from 54% to 98% on Cube-50 and from 17% to 67% on PushT-10
 <p align="center">
   <img src="assets/pusht_icsp.gif" width="80%"><br>
   <em>PushT, goal 50 steps ahead. ICSP on four evaluation episodes.</em>
+</p>
+<p align="center">
+  <img src="assets/tworoom_icsp.gif" width="80%"><br>
+  <em>TwoRoom, goal 50 steps ahead. ICSP on four evaluation episodes.</em>
+</p>
+<p align="center">
+  <img src="assets/reacher_icsp.gif" width="80%"><br>
+  <em>Reacher, goal 50 steps ahead. ICSP on four successful evaluation episodes.</em>
 </p>
 
 ## Why LeWM's planner struggles at longer horizons
@@ -125,8 +135,8 @@ per block next to roughly 32M for the frozen predictor. A 50-episode Cube-50 eva
 ### 1. Install
 
 ```bash
-git clone https://github.com/Gokul-Rajaraman/icsp-planning.git
-cd icsp-planning
+git clone https://github.com/Gokul-Rajaraman/icsp-planning-world-models.git
+cd icsp-planning-world-models
 uv venv --python=3.10 && source .venv/bin/activate
 uv pip install -r requirements.txt
 ```
