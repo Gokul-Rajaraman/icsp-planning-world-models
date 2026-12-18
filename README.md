@@ -43,32 +43,216 @@ have three causes:
 
 ## Method
 
-Everything is trained after the fact on frozen LeWM latents. No method reads privileged simulator state.
+This section gives the exact equations of the deployable variant (ICSP with estimated time to goal), the evaluation
+tests, and how ICSP differs from the baselines. Everything is trained after the fact on frozen LeWM latents; no method
+reads privileged simulator state.
 
-The skill prior is a conditional VAE over chunks of 5 blocks (25 environment steps). Its condition is the goal latent
-and the remaining time, `c = [z_{t+k}, log(1+k)/5.3]` with `k ~ U[25, 150]` from hindsight relabelling. The decoder is
-closed loop: block `j` of a chunk is decoded from the latent observed at that block, `a_j = pi(z_j, c, u, j)`.
+### Notation and the frozen world model
 
-A plan is a chain of skill codes `u_1..u_C` that covers the whole remaining horizon, up to 20 blocks. To score a plan,
-ICSP rolls each skill out in imagination: it decodes a block from the predicted latent, feeds the actions to the frozen
-predictor, and repeats. Imagined trajectories therefore stay on the behaviour manifold where the predictor is reliable.
-The cost is the closest approach to the goal over the plan, `min_h ||z_h - z_goal||^2`, which matches the any-time
-success criterion. CEM searches the codes with 300 samples and the iteration count is set so that the predictor block
-evaluations per replan stay within LeWM's 45,000 (300 x 30 x 5). The first skill then runs closed loop on real
-observations, and ICSP replans after 5 blocks.
+LeWM has an image encoder $E$, an action encoder $G$ and a latent predictor $F$, all frozen. An observation $o_t$ is a
+224 px frame and $z_t = E(o_t) \in \mathbb{R}^{192}$. Actions are normalised per dimension with the dataset's mean and
+standard deviation, as in LeWM's own evaluation. One block is $f_s = 5$ consecutive actions,
+$a_b \in \mathbb{R}^{5A}$, where $A$ is the action dimension. Given the action blocks so far, the predictor rolls the
+latent forward one block with a 3-block history:
 
-The time to goal `k` enters twice, in the prior's condition and in the planning horizon. Three variants differ only in
-where `k` comes from:
+```math
+\hat z_{b+1} = F\big(\hat z_{b-2:b},\; G(a_{b-2:b})\big), \qquad \hat z_0 = z_t .
+```
 
-| Variant | Time to goal from | Role |
-|---|---|---|
-| ICSP est. k (`--k est --horizon nominal`) | a 1.6M-parameter regressor on the current and goal latents | deployable, headline |
-| ICSP k-free (`--k none --horizon max`) | nowhere; the horizon is fixed at 20 blocks | no time information at all |
-| ICSP oracle k (default) | the true offset, plus the episode budget on Cube and PushT | upper bound |
+$F$, $G$ and $E$ are never updated. The only learned parts of ICSP are a skill prior $(q_\phi, \pi_\theta)$ and a
+steps-to-go regressor $r_\omega$, both trained on a bank $\mathcal{B}$ of frozen latents $z_i$, episode ids $e_i$,
+step indices $s_i$ and normalised actions $a_i$. The bank holds the first 600k frames of the task's dataset after every
+evaluation episode is removed.
 
-The prior type comes from dataset statistics alone. Demonstration data (Cube, PushT; lag-1 action autocorrelation about 0.87)
-gets the closed-loop prior with a 16-dimensional code. Random exploration data (TwoRoom 0.06, Reacher 0.00) contains no
-behaviour to imitate, so ICSP decodes whole chunks open loop from a 64-dimensional code.
+### Skill prior: a goal- and time-conditioned VAE over 25-step chunks
+
+**Training sample.** A start index $i$ is drawn uniformly, kept only if the next $L = 25$ steps lie in the same
+episode. A hindsight goal is drawn $k$ steps ahead in the same episode:
+
+```math
+k \sim \mathcal{U}\{25, \dots, 150\}, \qquad e_{i+k} = e_i,\; s_{i+k} - s_i = k .
+```
+
+The labels are the 25 recorded actions after $i$, grouped into 5 blocks, $X = (x_0, \dots, x_4)$ with
+$x_j = (a_{i+5j}, \dots, a_{i+5j+4})$. The condition is the goal latent and the log time to goal:
+
+```math
+c = \Big[\, z_{i+k},\; \tfrac{\log(1+k)}{5.3} \,\Big] \in \mathbb{R}^{193}.
+```
+
+The constant $5.3 \approx \log 201$ maps the trained range of $k$ into $[0, 1]$.
+
+**Model.** The encoder is $q_\phi(u \mid z_i, c, X) = \mathcal{N}(\mu_\phi, \operatorname{diag}\sigma_\phi^2)$ with a
+skill code $u \in \mathbb{R}^{d_z}$. The decoder depends on the data:
+
+- Demonstration data (Cube, PushT; lag-1 action autocorrelation about 0.87): a **closed-loop** decoder with
+  $d_z = 16$. Block $j$ is decoded from the latent observed at the start of that block,
+  ```math
+  \hat x_j = \pi_\theta\big(z_{i+5j},\, c,\, u,\, \mathrm{onehot}(j)\big), \qquad j = 0, \dots, 4 .
+  ```
+- Exploration data (TwoRoom 0.06, Reacher 0.00): an **open-loop chunk** decoder with $d_z = 64$,
+  $(\hat x_0, \dots, \hat x_4) = \pi_\theta(z_i, c, u)$.
+
+The decoder type is chosen by the rule autocorrelation $> 0.5$, computed from the dataset alone. Encoder, decoder
+and regressor are MLPs with two hidden layers of 1024 units and GELU activations.
+
+**Loss.** With $u = \mu_\phi + \sigma_\phi \odot \epsilon$, $\epsilon \sim \mathcal{N}(0, I)$:
+
+```math
+\mathcal{L}_{\text{prior}}(\phi, \theta) = \mathbb{E}\Big[\, \tfrac{1}{A} \sum_{j=0}^{4} \big\lVert \hat x_j - x_j \big\rVert_2^2
+\;+\; \beta\, \mathrm{KL}\big(q_\phi(u \mid z_i, c, X) \,\big\Vert\, \mathcal{N}(0, I)\big) \Big], \qquad \beta = 0.03 .
+```
+
+It is trained for 8,000 steps on batches of up to 4,096 samples, with AdamW (learning rate $3 \times 10^{-4}$, weight
+decay $10^{-4}$, cosine schedule). One model per training seed takes 20 to 35 s on one GPU. During training the
+closed-loop decoder sees real latents $z_{i+5j}$; during planning it sees the frozen predictor's latents.
+
+### Steps-to-go regressor
+
+The deployable variant never receives the time to goal. It estimates it from the current and goal latents:
+
+```math
+r_\omega(z, z_g) = \mathrm{MLP}\big([\, z,\; z_g,\; z_g - z \,]\big), \qquad
+\mathcal{L}_{\text{reg}}(\omega) = \mathbb{E}_{k \sim \mathcal{U}\{5,\dots,200\}}\Big[\big(r_\omega(z_i, z_{i+k}) - \tfrac{\log(1+k)}{5.3}\big)^2\Big],
+```
+
+with $(i, i+k)$ in the same episode. It uses the same optimiser for 8,000 steps (about 9 s). At test time:
+
+```math
+\hat k = \exp\!\big(5.3 \cdot \max(0,\, r_\omega(z_t, z_g))\big) - 1 .
+```
+
+### Planning: CEM over chains of skill codes with imagined closed-loop rollouts
+
+At each replan, with current latent $z_t$ and goal latent $z_g = E(o_g)$:
+
+1. **Horizon.** $H = \operatorname{clip}\big(\lceil \hat k / 5 \rceil,\, 5,\, 20\big)$ blocks, so plans cover up to
+   100 environment steps. The plan is a chain of $C = \lceil H/5 \rceil$ codes $U = (u_0, \dots, u_{C-1})$.
+2. **Condition of chunk $c$.** The estimated time left at the start of each chunk is
+   $\hat k_c = \max(\hat k - 25c,\, 25)$, and the condition is $c_c = [\, z_g,\; \log(1+\hat k_c)/5.3 \,]$.
+3. **Imagined closed-loop rollout.** Starting from $\hat z_0 = z_t$, for block $b = 5c + j$:
+   ```math
+   a_b = \pi_\theta\big(\hat z_b,\, c_c,\, u_c,\, \mathrm{onehot}(j)\big), \qquad
+   \hat z_{b+1} = F\big(\hat z_{b-2:b},\, G(a_{b-2:b})\big).
+   ```
+   Each block is decoded from the latent the frozen predictor has just produced, so imagined trajectories stay on the
+   behaviour manifold where the predictor is accurate. With the chunk decoder, the 5 blocks of chunk $c$ are decoded
+   at once from $\hat z_{5c}$.
+4. **Cost: closest approach to the goal.**
+   ```math
+   J(U) = \min_{1 \le h \le H} \big\lVert \hat z_h - z_g \big\rVert_2^2 ,
+   ```
+   which matches the success criterion: an episode succeeds if the goal is reached at any step.
+5. **CEM.** It starts at $\mu = 0$ and $\sigma = \sigma_0$ over $U \in \mathbb{R}^{C \times d_z}$. Each iteration
+   draws $S = 300$ samples $U^{(s)} = \mu + \sigma \odot \epsilon^{(s)}$ with $U^{(0)} = \mu$. It keeps the $K$
+   lowest-cost samples $\mathcal{E}$ and updates
+   ```math
+   \mu \leftarrow \tfrac{1}{K} \sum_{U \in \mathcal{E}} U, \qquad \sigma \leftarrow \max\big(\operatorname{std}_{U \in \mathcal{E}}(U),\, 10^{-3}\big).
+   ```
+   $(\sigma_0, K)$ is tuned per task on design seeds: (1, 30) for Cube and TwoRoom, (2, 15) for PushT, (1, 15) for
+   Reacher.
+6. **Matched budget.** Each sample costs $H$ predictor block evaluations, and one more rollout decodes the final plan.
+   The iteration count is
+   ```math
+   N_{\text{it}} = \max\Big(1,\; \Big\lfloor \tfrac{45{,}000 - H}{300\, H} \Big\rfloor\Big),
+   ```
+   so ICSP never exceeds LeWM's $300 \times 30 \times 5 = 45{,}000$ block evaluations per replan. Every predictor
+   call is counted by a wrapper on $F$.
+7. **Output.** The final mean $\mu$ is decoded through one more imagined rollout into the action plan.
+
+### Execution
+
+The policy executes the first chunk (5 blocks, 25 steps) and then replans, re-estimating $\hat k$ from the new
+observation. With the closed-loop decoder, every block after the first is re-decoded from the real observation
+using the chosen code and condition:
+
+```math
+a_{t+5j} = \pi_\theta\big(E(o_{t+5j}),\, c_0,\, u_0^\star,\, \mathrm{onehot}(j)\big), \qquad j = 1, \dots, 4 ,
+```
+
+so a slipped grasp is corrected within the skill instead of after 25 open-loop steps. The oracle-k variant replaces
+$\hat k$ with the true remaining offset (and the planning horizon with the remaining episode budget on Cube and
+PushT). The k-free variant drops $k$ from $c$ and fixes $H = 20$.
+
+### Evaluation tests
+
+The planner receives only the current frame and the goal frame. The environment is reset to the start's simulator
+state, and success is checked against the goal's simulator state with each environment's own test, at every step
+until the budget $T$ runs out:
+
+| Task | Success when |
+|---|---|
+| Cube | block position within 0.04 m: $\lVert p - p_g \rVert_2 < 0.04$ |
+| PushT | $\lVert s_{1:4} - g_{1:4} \rVert_2 < 20$ (agent and block position, px) and block angle within $\pi/9$ |
+| Reacher | every joint within 0.05 rad: $\max_j \lvert q_j - q_{g,j} \rvert < 0.05$ |
+| TwoRoom | agent position within 16: $\lVert x - x_g \rVert_2 < 16$ |
+
+```math
+\text{success} = \mathbb{1}\big[\, \exists\, t \le T :\ \text{the task test holds at } t \,\big].
+```
+
+**Standard test (LeWM's protocol).** For eval seed $\sigma$ and goal offset $k$, let $\mathcal{V}_k$ be the dataset
+rows $(e, s)$ whose episode continues at least $k$ steps after $s$. Fifty starts are drawn without replacement with
+`np.random.default_rng(σ)` (LeWM's sampler). The goal is the frame $k$ steps later in the same episode, and the budget
+is twice the offset:
+
+```math
+(e, s) \sim \mathcal{U}(\mathcal{V}_k), \qquad o_g = o_{e,\, s+k}, \qquad T = 2k .
+```
+
+**Unknown deadline.** The same pairs at $k \in \lbrace 25, 50 \rbrace$, but with a fixed budget $T = 200$. In the standard
+protocol the budget equals $2k$, so any planner that reads the remaining budget learns $k$ for free. Here it no
+longer can. Planners that need the true $k$ (oracle ICSP, oracle SAGE) are not run.
+
+**Cross-episode goals.** The start is a standard start $(e, s)$. The goal is a random state $(e', s')$ of a different
+held-out episode, $e' \ne e$, whose privileged displacement from the start matches what a within-episode goal at
+this offset would need:
+
+```math
+q_{10} \;\le\; d\big(x_{e,s},\, x_{e',s'}\big) \;\le\; q_{90}, \qquad
+q_p = \text{the } p\text{-th percentile of } \big\{ d(x_{e,s},\, x_{e,s+k}) \big\} \text{ over the seed's 50 standard pairs}.
+```
+
+The displacement $d$ is block position (px) plus $50 \times$ angle (rad) on PushT, agent position on TwoRoom, and the
+L2 norm of the privileged state on Cube and Reacher. Cube goals must have the block resting on the table (height within
+1 cm of the 5th percentile). Up to 200 goals are tried per start; starts with no valid goal are dropped. The budget is
+$T = 2k$. Goal episodes come from the held-out set, so goal images are never in the bank. Privileged state is used
+only to build these pairs; no method sees it.
+
+### What each method uses, and why ICSP's choice helps
+
+| Method | World model | What it learns | Search space | Horizon and cost | Time to goal |
+|---|---|---|---|---|---|
+| LeWM (CEM) | frozen LeWM | nothing | raw actions, $5A$ numbers per block | 5 blocks, terminal distance | none |
+| SPiRL-style prior | frozen LeWM | skill prior without goal or time | skill codes | up to 20 blocks, closest approach | none |
+| SAGE | frozen LeWM | subgoal generator and option prior (34M released) | option-prior samples | next subgoal, 3 to 5 blocks | remaining offset, true or estimated |
+| LeFlow | frozen LeWM, 320 calls per replan | flow over latent paths plus inverse dynamics (14M released) | sampled latent paths | 5 blocks, final distance | none |
+| SkiMo | its own learned skill dynamics | skill prior plus a new dynamics model | skill codes | 2 to 4 skills, distance under its own model | none |
+| GCBC, GCIQL, HIQL | none | a policy (and values) over the whole horizon | none, one block per step | none | none or true |
+| **ICSP est. k** | **frozen LeWM** | **goal- and time-conditioned skill prior (3M) and a steps-to-go regressor (1.6M)** | **skill codes, 16 numbers per 25 steps** | **up to 20 blocks, closest approach** | **estimated from the two images** |
+
+ICSP gets more out of the same frozen world model than the other planners:
+
+- **It searches where the predictor is reliable.** LeWM samples Gaussian actions. On Cube its predicted latents sit
+  at a nearest-neighbour distance of 14.9 from the data, against 5.3 for demonstration-like plans. ICSP decodes every
+  imagined block from the predicted latent with a decoder trained on demonstrations, so its rollouts stay close to the
+  data. The 16-dimensional skill code replaces 125 raw action numbers per 25 steps (Cube), which makes CEM's job
+  easier.
+- **It needs no new dynamics model and does not fine-tune the world model.** SkiMo plans with its own learned
+  dynamics, which compound their own errors and throw away the pretrained predictor. ICSP's only dynamics is the
+  frozen LeWM, whose accuracy along on-manifold plans holds for 20 blocks.
+- **It plans to the goal, not to a proxy.** SAGE plans toward a generated subgoal 15 to 25 steps ahead, and LeFlow
+  and LeWM score 5-block plans by their final distance. Errors in a generated subgoal, or a goal beyond 25 steps, are
+  invisible to them. ICSP scores the real goal over the whole plan, up to 100 steps, with the cost that matches the
+  success test.
+- **It uses the time to goal without being given it.** The prior is conditioned on how far the goal is, which
+  separates "move toward it now" from "first grasp, then transport". The deployable variant estimates this from the
+  two images, so it needs exactly what LeWM gets: the current frame and the goal frame.
+- **It is closed loop twice.** It is closed loop in imagination, decoding from predicted latents during the search,
+  and closed loop in execution, decoding from real observations within a skill. Model-free policies are closed loop
+  but have no model to look ahead with. Action-space planners look ahead but run 25 steps open loop.
+- **It is small and cheap to train.** About 4.6 to 5.0M trained parameters, trained in under a minute, against 14.1M
+  for LeFlow's and 34.3M for SAGE's released checkpoints.
 
 ## Results
 
