@@ -1,6 +1,13 @@
 __pycache__/
 *.pyc
-banks/
-results/
+banks*/
 videos/
 .venv/
+ext/
+# Scene (OGBench) is still running and is not released yet
+configs/eval/scene.yaml
+scripts/collect_ogb.py
+scripts/merge_h5.py
+results/scene/
+results/SCENE_TASK.md
+results/pairs/scene_*

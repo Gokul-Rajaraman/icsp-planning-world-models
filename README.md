@@ -130,6 +130,39 @@ Search budget is not the bottleneck. At a quarter of LeWM's per-replan budget, I
 per block next to roughly 32M for the frozen predictor. A 50-episode Cube-50 evaluation takes 48 to 55 s with ICSP and
 53 to 93 s with LeWM on the same H100/H200 nodes.
 
+## Benchmark against recent planners
+
+`results/` holds the full benchmark on Cube, PushT, TwoRoom and Reacher: every baseline, ablations, generalization
+tests, comparisons on the published draws of SAGE and LeFlow, and compute measurements. Every number can be recomputed
+from the per-run JSON files next to it.
+
+| File | Contents |
+|---|---|
+| `results/COMPARISON.md` | ICSP on LeFlow's draws and SAGE's exact queries, the long-horizon ranking, compute (time, peak GPU memory, trained parameters), the budget sweep and the training-data check |
+| `results/summary_<task>.md` | main tables, ablations, generalization tests and paired bootstrap tests per task |
+| `results/IMPLEMENTATION.md` | what each method's code does, with file and line references, tuning grids and known deviations |
+| `results/REFERENCE_NUMBERS.md` | published numbers, success tests and where our reproductions differ |
+| `results/results.csv` | one row per run (method, train seed, eval seed) |
+
+Headline results:
+
+- SAGE's released queries on Cube (H = 25 to 150, budget H): ICSP scores 96 to 100 against 56 to 84 for published
+  SAGE (visual), with significant gains of 14 to 40 points from H50 on.
+- SAGE's PushT queries (budget 2H): with learned components trained on the first 600k frames of SAGE's training split,
+  ICSP averages 77.0 against SAGE's 76.0, with no significant difference at any horizon. Trained on the full split
+  under the same hyperparameters, ICSP falls 16 to 25 points behind from H75 on (`COMPARISON.md`, section 6).
+- Long goal offsets on our protocol (Cube 100 to 200, PushT 100 and 150, Reacher 150 and 200, TwoRoom 100): ICSP
+  averages 83.7 with the true time to goal and 79.3 without it, against 73.4 for the best baseline (a SPiRL-style
+  skill prior, no time information) and 29.0 for LeWM.
+- ICSP trains 3.0 to 3.3M parameters, against 14.1M for LeFlow's and 34.3M for SAGE's released checkpoints. It plans
+  1.3 to 2.5 times faster per episode than LeWM at the same predictor budget. LeFlow and SkiMo plan 10 to 20 times
+  faster than ICSP but trail it by 53 to 63 points on PushT at offsets 100 and 150.
+
+Results for SAGE's own checkpoints come from the authors' released `paper_results.json`; SAGE's evaluator was not run.
+LeFlow's released checkpoint was run in our harness (`--method leflow_rel`). Both comparisons need the authors'
+repositories under `ext/` (or `ICSP_EXT`): `ext/SAGE` for the query manifests and `ext/LeFlow` plus
+`ext/ckpt/leflow/<task>/latent_planner.pt` for LeFlow.
+
 ## Quickstart
 
 ### 1. Install
@@ -168,33 +201,40 @@ By default the episodes used by evaluation seeds 42 to 51 are excluded, so one b
 ### 4. Plan and evaluate
 
 ```bash
-python scripts/evaluate.py cube --method icsp --offset 50 --seeds 42-46
-python scripts/evaluate.py cube --method lewm --offset 50 --seeds 42-46
-python scripts/evaluate.py cube --method gcbc --offset 50 --seeds 42-46
-python scripts/summarize.py
+python scripts/evaluate.py cube --method icsp --offset 50 --seeds 47-51 --train_seeds 0
+python scripts/evaluate.py cube --method lewm --offset 50 --seeds 47-51
+python scripts/evaluate.py cube --method gcbc --offset 50 --seeds 47-51 --train_seeds 0
+python scripts/report.py                 # results/results.csv and results/summary_<task>.md
 ```
 
-The first ICSP run trains the skill prior (8000 steps) and caches it in `banks/`. The goal
-is the frame `--offset` steps ahead in a held-out episode and the episode budget is twice that. Add
-`--video videos/` to save one mp4 per episode, then `python scripts/make_gifs.py videos/<run> out.gif` to tile a few
-of them into a GIF.
+The first run of a learned method trains its components (`scripts/train.py` trains them ahead of time) and caches them
+in `banks/`. The goal is the frame `--offset` steps ahead in a held-out episode and the episode budget is twice that.
+`--test` selects the cross-episode, stitching, perturbation or SAGE-query tests. Add `--video videos/` to save one mp4
+per episode, then `python scripts/make_gifs.py videos/<run> out.gif` to tile a few of them into a GIF.
 
 ## Repository layout
 
 ```
 icsp/priors.py      closed-loop and open-loop skill priors (conditional VAEs) and their training
-icsp/planner.py     ICSPSolver: CEM over chained skill codes with imagined closed-loop rollouts
+icsp/planner.py     ICSP solver: CEM over chained skill codes with imagined closed-loop rollouts; group-A planners
 icsp/policy.py      receding-horizon policy with closed-loop skill execution
-icsp/baselines.py   goal-conditioned BC baseline
+icsp/baselines.py   GCBC, GCBC-warm, GCBC-seeded, retrieval and other learned-prior baselines
+icsp/gcrl.py        GCIQL and HIQL on frozen latents
+icsp/neighbours.py  SAGE, LeFlow and SkiMo reimplementations on frozen LeWM
+icsp/released.py    wrapper that runs LeFlow's released checkpoint
+icsp/tests.py       cross, stitch, perturb and SAGE-query test pairs
+icsp/diag.py        predictor-call counting, timing, peak memory and off-manifold diagnostics
 icsp/common.py      task table, evaluation episodes, LeWM loading, latent bank
-scripts/            build_bank, evaluate, summarize, make_gifs
+scripts/            build_bank, train, evaluate, make_pairs, report, compare, make_gifs
 configs/eval/       environment and evaluation configs from LeWM
+results/            benchmark results (see above)
 ```
 
 ## Acknowledgements
 
 This work builds on [LeWorldModel](https://github.com/lucas-maes/le-wm) by Maes, Le Lidec, Scieur, LeCun and
-Balestriero, and on [stable-worldmodel](https://github.com/galilai-group/stable-worldmodel). The files in
+Balestriero, and on [stable-worldmodel](https://github.com/galilai-group/stable-worldmodel). The SAGE and LeFlow
+comparisons use the authors' released query manifests, results and checkpoints. The files in
 `configs/eval/` come from the LeWM repository (MIT license).
 
 ## License

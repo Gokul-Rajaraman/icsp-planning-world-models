@@ -26,7 +26,7 @@ class ICSPPolicy(swm.policy.WorldModelPolicy):
         with torch.inference_mode():
             zo = self.jepa.encode({"pixels": info_dict["pixels"][chk].cuda().float()})["emb"][:, -1]
             u = torch.stack([self._skill[i]["u"] for i in chk]).cuda()
-            cv = torch.stack([self._skill[i]["cv"] for i in chk]).cuda()
+            cv = None if self._skill[chk[0]]["cv"] is None else torch.stack([self._skill[i]["cv"] for i in chk]).cuda()
             j = torch.tensor([self._stepin[i] // fs for i in chk], device="cuda")
             ab = self.fb.decode_block(zo, u, cv, j).float().cpu().clone()
         for r, i in enumerate(chk):
@@ -60,16 +60,18 @@ class ICSPPolicy(swm.policy.WorldModelPolicy):
                 else:
                     sliced[k] = v
             sliced["hist_t"] = torch.full((len(replan),), float(self._t))
+            sliced["hist_env"] = idx.clone()
             out = self.solver(sliced, init_action=None)
             self.n_solves += len(replan)
             sk = out.get("skill") if isinstance(out, dict) else None
             if self.fb is not None and sk is not None:
                 for r, i in enumerate(replan):
-                    self._skill[i] = dict(u=sk["u"][r], cv=sk["cv"][r], n=int(sk["n"][r]))
+                    self._skill[i] = dict(u=sk["u"][r], cv=None if sk["cv"] is None else sk["cv"][r], n=int(sk["n"][r]))
                     self._stepin[i] = 0
             plan = out["actions"][:, :self.cfg.receding_horizon].reshape(len(replan), self.flatten_receding_horizon, -1)
+            nb = out.get("n_blocks") if isinstance(out, dict) else None           # variable-length options (SAGE)
             for r, i in enumerate(replan):
-                self._action_buffer[i].extend(plan[r])
+                self._action_buffer[i].extend(plan[r] if nb is None else plan[r][:int(nb[r]) * fs])
         action = torch.zeros((n_envs, self.env.single_action_space.shape[-1]))
         for i in range(n_envs):
             if not dead[i]:
