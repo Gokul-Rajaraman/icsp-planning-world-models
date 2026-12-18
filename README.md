@@ -82,16 +82,22 @@ c = \Big[\, z_{i+k},\; \tfrac{\log(1+k)}{5.3} \,\Big] \in \mathbb{R}^{193}.
 
 The constant $5.3 \approx \log 201$ maps the trained range of $k$ into $[0, 1]$.
 
-**Model.** The encoder is $q_\phi(u \mid z_i, c, X) = \mathcal{N}(\mu_\phi, \operatorname{diag}\sigma_\phi^2)$ with a
+**Model.** The encoder is $q_\phi(u \mid z_i, c, X) = \mathcal{N}(\mu_\phi, \mathrm{diag}\sigma_\phi^2)$ with a
 skill code $u \in \mathbb{R}^{d_z}$. The decoder depends on the data:
 
-- Demonstration data (Cube, PushT; lag-1 action autocorrelation about 0.87): a **closed-loop** decoder with
-  $d_z = 16$. Block $j$ is decoded from the latent observed at the start of that block,
-  ```math
-  \hat x_j = \pi_\theta\big(z_{i+5j},\, c,\, u,\, \mathrm{onehot}(j)\big), \qquad j = 0, \dots, 4 .
-  ```
-- Exploration data (TwoRoom 0.06, Reacher 0.00): an **open-loop chunk** decoder with $d_z = 64$,
-  $(\hat x_0, \dots, \hat x_4) = \pi_\theta(z_i, c, u)$.
+Demonstration data (Cube, PushT; lag-1 action autocorrelation about 0.87) gets a **closed-loop** decoder with
+$d_z = 16$. Block $j$ is decoded from the latent observed at the start of that block:
+
+```math
+\hat x_j = \pi_\theta\big(z_{i+5j},\, c,\, u,\, \mathrm{onehot}(j)\big), \qquad j = 0, \dots, 4 .
+```
+
+Exploration data (TwoRoom 0.06, Reacher 0.00) contains no behaviour to imitate and gets an **open-loop chunk**
+decoder with $d_z = 64$:
+
+```math
+(\hat x_0, \dots, \hat x_4) = \pi_\theta(z_i, c, u).
+```
 
 The decoder type is chosen by the rule autocorrelation $> 0.5$, computed from the dataset alone. Encoder, decoder
 and regressor are MLPs with two hidden layers of 1024 units and GELU activations.
@@ -126,39 +132,58 @@ with $(i, i+k)$ in the same episode. It uses the same optimiser for 8,000 steps 
 
 At each replan, with current latent $z_t$ and goal latent $z_g = E(o_g)$:
 
-1. **Horizon.** $H = \operatorname{clip}\big(\lceil \hat k / 5 \rceil,\, 5,\, 20\big)$ blocks, so plans cover up to
-   100 environment steps. The plan is a chain of $C = \lceil H/5 \rceil$ codes $U = (u_0, \dots, u_{C-1})$.
-2. **Condition of chunk $c$.** The estimated time left at the start of each chunk is
-   $\hat k_c = \max(\hat k - 25c,\, 25)$, and the condition is $c_c = [\, z_g,\; \log(1+\hat k_c)/5.3 \,]$.
-3. **Imagined closed-loop rollout.** Starting from $\hat z_0 = z_t$, for block $b = 5c + j$:
-   ```math
-   a_b = \pi_\theta\big(\hat z_b,\, c_c,\, u_c,\, \mathrm{onehot}(j)\big), \qquad
-   \hat z_{b+1} = F\big(\hat z_{b-2:b},\, G(a_{b-2:b})\big).
-   ```
-   Each block is decoded from the latent the frozen predictor has just produced, so imagined trajectories stay on the
-   behaviour manifold where the predictor is accurate. With the chunk decoder, the 5 blocks of chunk $c$ are decoded
-   at once from $\hat z_{5c}$.
-4. **Cost: closest approach to the goal.**
-   ```math
-   J(U) = \min_{1 \le h \le H} \big\lVert \hat z_h - z_g \big\rVert_2^2 ,
-   ```
-   which matches the success criterion: an episode succeeds if the goal is reached at any step.
-5. **CEM.** It starts at $\mu = 0$ and $\sigma = \sigma_0$ over $U \in \mathbb{R}^{C \times d_z}$. Each iteration
-   draws $S = 300$ samples $U^{(s)} = \mu + \sigma \odot \epsilon^{(s)}$ with $U^{(0)} = \mu$. It keeps the $K$
-   lowest-cost samples $\mathcal{E}$ and updates
-   ```math
-   \mu \leftarrow \tfrac{1}{K} \sum_{U \in \mathcal{E}} U, \qquad \sigma \leftarrow \max\big(\operatorname{std}_{U \in \mathcal{E}}(U),\, 10^{-3}\big).
-   ```
-   $(\sigma_0, K)$ is tuned per task on design seeds: (1, 30) for Cube and TwoRoom, (2, 15) for PushT, (1, 15) for
-   Reacher.
-6. **Matched budget.** Each sample costs $H$ predictor block evaluations, and one more rollout decodes the final plan.
-   The iteration count is
-   ```math
-   N_{\text{it}} = \max\Big(1,\; \Big\lfloor \tfrac{45{,}000 - H}{300\, H} \Big\rfloor\Big),
-   ```
-   so ICSP never exceeds LeWM's $300 \times 30 \times 5 = 45{,}000$ block evaluations per replan. Every predictor
-   call is counted by a wrapper on $F$.
-7. **Output.** The final mean $\mu$ is decoded through one more imagined rollout into the action plan.
+**1. Horizon.** The plan covers up to 100 environment steps:
+
+```math
+H = \mathrm{clip}\big(\lceil \hat k / 5 \rceil,\, 5,\, 20\big) \text{ blocks}, \qquad C = \lceil H/5 \rceil \text{ codes } U = (u_0, \dots, u_{C-1}).
+```
+
+**2. Condition of each chunk.** The estimated time left at the start of chunk $c$ sets its condition:
+
+```math
+\hat k_c = \max(\hat k - 25c,\, 25), \qquad c_c = \Big[\, z_g,\; \tfrac{\log(1+\hat k_c)}{5.3} \,\Big].
+```
+
+**3. Imagined closed-loop rollout.** Starting from $\hat z_0 = z_t$, for block $b = 5c + j$:
+
+```math
+a_b = \pi_\theta\big(\hat z_b,\, c_c,\, u_c,\, \mathrm{onehot}(j)\big), \qquad
+\hat z_{b+1} = F\big(\hat z_{b-2:b},\, G(a_{b-2:b})\big).
+```
+
+Each block is decoded from the latent the frozen predictor has just produced, so imagined trajectories stay on the
+behaviour manifold where the predictor is accurate. With the chunk decoder, the 5 blocks of chunk $c$ are decoded at
+once from $\hat z_{5c}$.
+
+**4. Cost: closest approach to the goal.** This matches the success criterion, under which an episode succeeds if the
+goal is reached at any step:
+
+```math
+J(U) = \min_{1 \le h \le H} \big\lVert \hat z_h - z_g \big\rVert_2^2 .
+```
+
+**5. CEM.** It starts at $\mu = 0$ and $\sigma = \sigma_0$ over $U \in \mathbb{R}^{C \times d_z}$. Each iteration
+draws $S = 300$ samples $U^{(s)} = \mu + \sigma \odot \epsilon^{(s)}$ with $U^{(0)} = \mu$, keeps the $K$ lowest-cost
+samples $\mathcal{E}$, and updates
+
+```math
+\mu \leftarrow \frac{1}{K} \sum_{U \in \mathcal{E}} U, \qquad \sigma \leftarrow \max\big(\mathrm{std}_{U \in \mathcal{E}}(U),\, 10^{-3}\big).
+```
+
+$(\sigma_0, K)$ is tuned per task on design seeds: (1, 30) for Cube and TwoRoom, (2, 15) for PushT, (1, 15) for
+Reacher.
+
+**6. Matched budget.** Each sample costs $H$ predictor block evaluations, and one more rollout decodes the final plan.
+The iteration count is
+
+```math
+N_{\text{it}} = \max\Big(1,\; \Big\lfloor \frac{45000 - H}{300\, H} \Big\rfloor\Big),
+```
+
+so ICSP never exceeds LeWM's $300 \times 30 \times 5 = 45000$ block evaluations per replan. Every predictor call is
+counted by a wrapper on $F$.
+
+**7. Output.** The final mean $\mu$ is decoded through one more imagined rollout into the action plan.
 
 ### Execution
 
